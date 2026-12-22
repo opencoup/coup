@@ -41,7 +41,17 @@ param(
 
     $LeaseSeconds = 3600
     $OfferSeconds = 60
-    $MessageNames = @{ 1 = 'DISCOVER'; 2 = 'OFFER'; 3 = 'REQUEST'; 4 = 'DECLINE'; 5 = 'ACK'; 6 = 'NAK'; 7 = 'RELEASE'; 8 = 'INFORM' }
+
+    $MessageNames = @{
+        1 = 'DISCOVER';
+        2 = 'OFFER';
+        3 = 'REQUEST';
+        4 = 'DECLINE';
+        5 = 'ACK';
+        6 = 'NAK';
+        7 = 'RELEASE';
+        8 = 'INFORM'
+    }
 
     $leases = @{} # address as [uint32] -> @{ Mac; Expires }
 
@@ -135,8 +145,13 @@ param(
         while ($true) {
             $text = Read-Host $Prompt
             if ([string]::IsNullOrWhiteSpace($text)) { return }
-            try { return & $Resolve $text }
-            catch { Write-Host $_.Exception.Message -ForegroundColor Yellow }
+
+            try {
+                return & $Resolve $text
+            }
+            catch {
+                Write-Host $_.Exception.Message -ForegroundColor Yellow
+            }
         }
     }
 
@@ -174,7 +189,9 @@ param(
 
     function Remove-Lease([string]$Mac) {
         foreach ($address in @($leases.Keys)) {
-            if ($leases[$address].Mac -eq $Mac) { $leases.Remove($address) }
+            if ($leases[$address].Mac -eq $Mac) {
+                $leases.Remove($address)
+            }
         }
     }
 
@@ -185,29 +202,38 @@ param(
 
     # --- Packets (RFC 2131 and RFC 2132) ---
 
-    # Returns $null for anything that is not a DHCP request from an Ethernet client.
+    # Throws a readable reason for anything that is not a usable DHCP request.
     function Read-Packet([byte[]]$Data) {
-        if ($Data.Length -lt 241 -or $Data[0] -ne 1 -or $Data[1] -ne 1 -or $Data[2] -ne 6) { return }
-        if ([BitConverter]::ToString($Data, 236, 4) -ne '63-82-53-63') { return }
+        if ($Data.Length -lt 241) { throw "$($Data.Length) bytes is too short for a DHCP message" }
+        if ([BitConverter]::ToString($Data, 236, 4) -ne '63-82-53-63') { throw 'it is not a DHCP message' }
+        if ($Data[0] -ne 1) { throw 'it is not a request from a client' }
+
+        # The hardware type in $Data[1] is not checked, because some clients send 0 instead of 1 for Ethernet.
+        if ($Data[2] -ne 6) { throw "the hardware address is $($Data[2]) bytes long instead of 6" }
 
         $options = @{}
         $i = 240
         while ($i -lt $Data.Length -and $Data[$i] -ne 255) {
             if ($Data[$i] -eq 0) { $i++; continue }
-            if ($i + 1 -ge $Data.Length) { return }
+            if ($i + 1 -ge $Data.Length) { throw "option $($Data[$i]) is cut off" }
             $length = $Data[$i + 1]
-            if ($i + 2 + $length -gt $Data.Length) { return }
+
+            if ($i + 2 + $length -gt $Data.Length) { throw "option $($Data[$i]) is cut off" }
             $value = [byte[]]::new($length)
             [array]::Copy($Data, $i + 2, $value, 0, $length)
             $options[[int]$Data[$i]] = $value
             $i += 2 + $length
         }
-        if (-not $options[53] -or $options[53].Length -ne 1) { return }
+
+        if (-not $options[53] -or $options[53].Length -ne 1) { throw 'the DHCP message type is missing' }
 
         $serverId = $null
-        $wanted = ConvertTo-Number ([ipaddress]::new([byte[]]$Data[12..15]))
+        $current = ConvertTo-Number ([ipaddress]::new([byte[]]$Data[12..15]))
+        $wanted = $current
         if ($options[54] -and $options[54].Length -eq 4) { $serverId = ConvertTo-Number ([ipaddress]::new($options[54])) }
         if ($options[50] -and $options[50].Length -eq 4) { $wanted = ConvertTo-Number ([ipaddress]::new($options[50])) }
+
+        $mac = [BitConverter]::ToString($Data, 28, 6)
 
         # The name comes from the network, so keep control characters away from the console.
         $name = ''
@@ -216,8 +242,9 @@ param(
         [pscustomobject]@{
             Data     = $Data
             Type     = [int]$options[53][0]
-            Mac      = [BitConverter]::ToString($Data, 28, 6)
-            Name     = $name
+            Mac      = $mac
+            Client   = "$mac $name".Trim()
+            Current  = $current
             Wanted   = $wanted
             ServerId = $serverId
             Relayed  = [BitConverter]::ToUInt32($Data, 24) -ne 0
@@ -225,33 +252,37 @@ param(
     }
 
     # In the log, "<-" is a message from a client and "->" is our answer.
-    function Write-Log($Request, [string]$Text, [string]$Color = 'Gray') {
-        $client = "$($Request.Mac) $($Request.Name)".Trim()
-        Write-Host "$(Get-Date -Format HH:mm:ss)  $client  $Text" -ForegroundColor $Color
+    function Write-Log([string]$From, [string]$Text, [string]$Color = 'Gray') {
+        Write-Host "$(Get-Date -Format HH:mm:ss)  $From  $Text" -ForegroundColor $Color
+    }
+
+    # An option whose value is one or more 4-byte numbers, such as addresses.
+    function ConvertTo-Option([int]$Code, [uint32[]]$Numbers) {
+        $Code
+        4 * $Numbers.Count
+        foreach ($number in $Numbers) {
+            (ConvertTo-Address $number).GetAddressBytes()
+        }
     }
 
     function Send-Reply($Request, [int]$Type, [uint32]$Address, [string]$Reason) {
-        $serverId = (ConvertTo-Address $settings.Network.Address).GetAddressBytes()
+        $options = @(53, 1, $Type)
+        $options += ConvertTo-Option 54 $settings.Network.Address
 
-        $options = [System.Collections.Generic.List[byte]]::new()
-        $options.AddRange([byte[]](53, 1, $Type))
-        $options.AddRange([byte[]](@(54, 4) + $serverId))
         if ($Type -ne 6) {
-            $options.AddRange([byte[]](@(1, 4) + (ConvertTo-Address $settings.Network.Mask).GetAddressBytes()))
-            $options.AddRange([byte[]](@(51, 4) + (ConvertTo-Address $LeaseSeconds).GetAddressBytes()))
+            $options += ConvertTo-Option 1 $settings.Network.Mask
+            $options += ConvertTo-Option 51 $LeaseSeconds
 
             if ($settings.Gateway) {
-                $options.AddRange([byte[]](@(3, 4) + (ConvertTo-Address $settings.Gateway).GetAddressBytes()))
+                $options += ConvertTo-Option 3 $settings.Gateway
             }
 
             if ($settings.Dns) {
-                $options.AddRange([byte[]](6, (4 * $settings.Dns.Count)))
-                foreach ($server in $settings.Dns) {
-                    $options.AddRange((ConvertTo-Address $server).GetAddressBytes())
-                }
+                $options += ConvertTo-Option 6 $settings.Dns
             }
         }
-        $options.Add(255)
+
+        $options += 255
 
         $reply = [byte[]]::new([math]::Max(300, 240 + $options.Count))
         $reply[0] = 2
@@ -263,23 +294,28 @@ param(
             (ConvertTo-Address $Address).GetAddressBytes().CopyTo($reply, 16)
         }
         ([byte[]](99, 130, 83, 99)).CopyTo($reply, 236)
-        $options.CopyTo($reply, 240)
+        ([byte[]]$options).CopyTo($reply, 240)
+
+        # A client that renews its address expects the answer there. Others may not have one yet, so broadcast.
+        $target = [ipaddress]::Broadcast
+        if ($Type -eq 5 -and $Request.Current -eq $Address) {
+            $target = ConvertTo-Address $Address
+        }
 
         $step = "-> $($MessageNames[$Type])"
         try {
-            # The client may not have a usable address yet, so always broadcast.
-            $null = $socket.SendTo($reply, [System.Net.IPEndPoint]::new([ipaddress]::Broadcast, 68))
+            $null = $socket.SendTo($reply, [System.Net.IPEndPoint]::new($target, 68))
         }
         catch {
-            Write-Log $Request "$step FAILED, could not send: $($_.Exception.GetBaseException().Message)" Red
+            Write-Log $Request.Client "$step FAILED, could not send: $($_.Exception.GetBaseException().Message)" Red
             return
         }
 
         if ($Type -eq 6) {
-            Write-Log $Request "$step $Reason" Red
+            Write-Log $Request.Client "$step $Reason" Red
         }
         else {
-            Write-Log $Request "$step $(ConvertTo-Address $Address)" Green
+            Write-Log $Request.Client "$step $(ConvertTo-Address $Address)" Green
         }
     }
 
@@ -288,15 +324,23 @@ param(
         $wanted = $Request.Wanted
         $wantedText = ConvertTo-Address $wanted
         $forOtherServer = $null -ne $Request.ServerId -and $Request.ServerId -ne $settings.Network.Address
+        $holdsWanted = $leases[$wanted] -and $leases[$wanted].Mac -eq $mac
 
         $step = $MessageNames[$Request.Type]
-        if (-not $step) { $step = "message type $($Request.Type)" }
-        if ($wanted -ne 0) { $step += " $wantedText" }
-        Write-Log $Request "<- $step"
+
+        if (-not $step) {
+            $step = "message type $($Request.Type)"
+        }
+
+        if ($wanted -ne 0) {
+            $step += " $wantedText"
+        }
+
+        Write-Log $Request.Client "<- $step"
 
         # A relay agent forwards requests from other subnets, which this pool cannot serve.
         if ($Request.Relayed) {
-            Write-Log $Request 'No answer: the request was relayed from another subnet' Yellow
+            Write-Log $Request.Client 'No answer: the request was relayed from another subnet' Yellow
             return
         }
 
@@ -304,19 +348,22 @@ param(
             1 { # DISCOVER
                 $address = Find-Address $mac $wanted
                 if ($null -eq $address) {
-                    Write-Log $Request 'No OFFER: the pool has no free address' Red
+                    Write-Log $Request.Client 'No OFFER: the pool has no free address' Red
                     return
                 }
 
-                if (-not $leases[$address] -or $leases[$address].Mac -ne $mac -or $leases[$address].Expires -lt (Get-Date)) {
+                # Reserve the address briefly, unless the client already has a running lease on it.
+                $lease = $leases[$address]
+                if (-not $lease -or $lease.Mac -ne $mac -or $lease.Expires -lt (Get-Date)) {
                     Set-Lease $address $mac $OfferSeconds
                 }
+
                 Send-Reply $Request 2 $address
             }
             3 { # REQUEST
                 if ($forOtherServer) {
                     Remove-Lease $mac
-                    Write-Log $Request "No ACK: the client chose another DHCP server, $(ConvertTo-Address $Request.ServerId)" Yellow
+                    Write-Log $Request.Client "No ACK: the client chose another DHCP server, $(ConvertTo-Address $Request.ServerId)" Yellow
                     return
                 }
 
@@ -329,7 +376,7 @@ param(
                 # Without a server id, an address outside the pool may belong to another DHCP server.
                 $inPool = $wanted -ge $settings.Start -and $wanted -le $settings.End
                 if ($null -eq $Request.ServerId -and -not $inPool) {
-                    Write-Log $Request "No ACK: $wantedText is not in the pool" Yellow
+                    Write-Log $Request.Client "No ACK: $wantedText is not in the pool" Yellow
                     return
                 }
 
@@ -337,14 +384,14 @@ param(
                 Send-Reply $Request 6 0 "$wantedText $reason"
             }
             4 { # DECLINE: the client found the address already in use, so rest it for a while
-                if ($forOtherServer -or -not $leases[$wanted] -or $leases[$wanted].Mac -ne $mac) { return }
+                if ($forOtherServer -or -not $holdsWanted) { return }
                 $leases[$wanted] = @{ Mac = 'declined'; Expires = (Get-Date).AddSeconds($LeaseSeconds) }
-                Write-Log $Request "$wantedText is in use by another device, skipping it for now" Yellow
+                Write-Log $Request.Client "$wantedText is in use by another device, skipping it for now" Yellow
             }
             7 { # RELEASE
-                if ($forOtherServer -or -not $leases[$wanted] -or $leases[$wanted].Mac -ne $mac) { return }
+                if ($forOtherServer -or -not $holdsWanted) { return }
                 $leases.Remove($wanted)
-                Write-Log $Request "$wantedText is free again"
+                Write-Log $Request.Client "$wantedText is free again"
             }
         }
     }
@@ -352,20 +399,33 @@ param(
     # --- Main ---
 
     $settings = if ($Pool) { Resolve-Pool $Pool } else { Read-Pool }
+
     if (-not $settings) { return }
 
     # Only ask for the optional settings when the pool was asked for too, so that -Pool alone runs unattended.
-    if ($Gateway) { $settings.Gateway = Resolve-Gateway $Gateway }
-    elseif (-not $Pool) { $settings.Gateway = Read-Valid 'Gateway (blank for none)' { Resolve-Gateway $args[0] } }
+    if ($Gateway) {
+        $settings.Gateway = Resolve-Gateway $Gateway
+    }
+    elseif (-not $Pool) {
+        $settings.Gateway = Read-Valid 'Gateway (blank for none)' { Resolve-Gateway $args[0] }
+    }
 
-    if ($Dns) { $settings.Dns = @(Resolve-DnsList $Dns) }
-    elseif (-not $Pool) { $settings.Dns = @(Read-Valid 'DNS servers, separated by commas (blank for none)' { Resolve-DnsList $args[0] }) }
+    if ($Dns) {
+        $settings.Dns = @(Resolve-DnsList $Dns)
+    }
+    elseif (-not $Pool) {
+        $settings.Dns = @(Read-Valid 'DNS servers, separated by commas (blank for none)' { Resolve-DnsList $args[0] })
+    }
 
     $serverAddress = ConvertTo-Address $settings.Network.Address
 
     $socket = [System.Net.Sockets.Socket]::new('InterNetwork', 'Dgram', 'Udp')
     try {
         $socket.EnableBroadcast = $true
+
+        # SIO_UDP_CONNRESET: without this, answering a client that is gone makes the next receive fail.
+        $null = $socket.IOControl(-1744830452, [byte[]](0, 0, 0, 0), $null)
+
         try {
             # Bind to the adapter's own address so that no other network is served by accident.
             $socket.Bind([System.Net.IPEndPoint]::new($serverAddress, 67))
@@ -378,27 +438,36 @@ param(
         Write-Host "Pool:    $(ConvertTo-Address $settings.Start) - $(ConvertTo-Address $settings.End)"
         Write-Host "Gateway: $(if ($settings.Gateway) { ConvertTo-Address $settings.Gateway } else { 'none' })"
         Write-Host "DNS:     $(if ($settings.Dns) { ($settings.Dns | ForEach-Object { ConvertTo-Address $_ }) -join ', ' } else { 'none' })"
-        Write-Host 'If no requests show up, check that Windows Firewall allows inbound UDP port 67.'
+
         Write-Host 'Press Ctrl+C to stop.'
 
         $buffer = [byte[]]::new(65535)
         while ($true) {
             # Wait in short steps, because Ctrl+C cannot interrupt a blocking receive.
             if (-not $socket.Poll(500000, 'SelectRead')) { continue }
-            $length = $socket.Receive($buffer)
+            $sender = [System.Net.EndPoint][System.Net.IPEndPoint]::new([ipaddress]::Any, 0)
+            $length = $socket.ReceiveFrom($buffer, [ref]$sender)
             $data = [byte[]]::new($length)
             [array]::Copy($buffer, $data, $length)
 
             try {
                 $request = Read-Packet $data
-                if ($request) { Invoke-Request $request }
             }
             catch {
-                Write-Host "$(Get-Date -Format HH:mm:ss)  Could not handle a request: $($_.Exception.Message)" -ForegroundColor Yellow
+                Write-Log $sender "Ignored a packet: $($_.Exception.Message)" Yellow
+                continue
+            }
+
+            try {
+                Invoke-Request $request
+            }
+            catch {
+                Write-Log $request.Client "Could not handle the request: $($_.Exception.Message)" Red
             }
         }
     }
     finally {
         $socket.Close()
     }
+
 } -Pool $Pool -Gateway $Gateway -Dns $Dns
