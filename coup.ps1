@@ -20,10 +20,10 @@
     .\coup.ps1 -Pool 192.168.50.100-192.168.50.200 -Gateway 192.168.50.1 -Dns 1.1.1.1,8.8.8.8
 
 .EXAMPLE
-    irm https://raw.githubusercontent.com/opencoup/coup/refs/heads/main/coup.ps1 | iex
+    irm https://github.com/opencoup/coup/raw/main/coup.ps1 | iex
 
 .EXAMPLE
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/opencoup/coup/refs/heads/main/coup.ps1))) -Pool 192.168.50.100-192.168.50.200
+    & ([scriptblock]::Create((irm https://github.com/opencoup/coup/raw/main/coup.ps1))) -Pool 192.168.50.100-192.168.50.200
 #>
 [CmdletBinding()]
 param(
@@ -143,7 +143,7 @@ param(
     # Asks until the answer is valid. Returns nothing if the answer is blank.
     function Read-Valid([string]$Prompt, [scriptblock]$Resolve) {
         while ($true) {
-            $text = Read-Host $Prompt
+            $text = Read-Host $Prompt.PadRight(49) # the longest prompt
             if ([string]::IsNullOrWhiteSpace($text)) { return }
 
             try {
@@ -252,8 +252,9 @@ param(
     }
 
     # In the log, "<-" is a message from a client and "->" is our answer.
+    # The sender column fits a hardware address and a 15-character name, the longest a Windows PC normally has.
     function Write-Log([string]$From, [string]$Text, [string]$Color = 'Gray') {
-        Write-Host "$(Get-Date -Format HH:mm:ss)  $From  $Text" -ForegroundColor $Color
+        Write-Host "$(Get-Date -Format HH:mm:ss)  $($From.PadRight(33))  $Text" -ForegroundColor $Color
     }
 
     # An option whose value is one or more 4-byte numbers, such as addresses.
@@ -302,7 +303,7 @@ param(
             $target = ConvertTo-Address $Address
         }
 
-        $step = "-> $($MessageNames[$Type])"
+        $step = "-> $($MessageNames[$Type].PadRight(8))"
         try {
             $null = $socket.SendTo($reply, [System.Net.IPEndPoint]::new($target, 68))
         }
@@ -333,7 +334,7 @@ param(
         }
 
         if ($wanted -ne 0) {
-            $step += " $wantedText"
+            $step = "$($step.PadRight(8)) $wantedText"
         }
 
         Write-Log $Request.Client "<- $step"
@@ -435,9 +436,9 @@ param(
         }
 
         Write-Host "DHCP server listening on ${serverAddress}:67 ($($settings.Network.Adapter))" -ForegroundColor Green
-        Write-Host "Pool:    $(ConvertTo-Address $settings.Start) - $(ConvertTo-Address $settings.End)"
+        Write-Host "Pool   : $(ConvertTo-Address $settings.Start) - $(ConvertTo-Address $settings.End)"
         Write-Host "Gateway: $(if ($settings.Gateway) { ConvertTo-Address $settings.Gateway } else { 'none' })"
-        Write-Host "DNS:     $(if ($settings.Dns) { ($settings.Dns | ForEach-Object { ConvertTo-Address $_ }) -join ', ' } else { 'none' })"
+        Write-Host "DNS    : $(if ($settings.Dns) { ($settings.Dns | ForEach-Object { ConvertTo-Address $_ }) -join ', ' } else { 'none' })"
 
         Write-Host 'Press Ctrl+C to stop.'
 
